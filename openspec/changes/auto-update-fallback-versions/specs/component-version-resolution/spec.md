@@ -1,217 +1,147 @@
-# Spec Delta
-
 ## Purpose
 
-Defines how the release build in `build.yml` decides which OpenSSL and Beats
-versions go into the image, so that a published `:latest` never carries an older
-OpenSSL or Beats than the image it replaces, even when upstream version lookup fails.
+Keep the release build's fallback versions current without automatically
+downgrading the production images in GHCR or ECR.
 
 ## ADDED Requirements
 
 ### Requirement: Authenticated Upstream Lookup With Retry
-The `Resolve component versions` step of the `build` job in `build.yml` SHALL
-authenticate its `api.github.com` requests for the latest OpenSSL 3.5.x release and
-the latest Beats release with the workflow `GITHUB_TOKEN`. For each component it
-SHALL make up to 3 attempts, spread over roughly 30 seconds, before treating the
-lookup as failed.
 
-#### Scenario: Lookup succeeds on the first attempt
-- **WHEN** `api.github.com` returns the latest OpenSSL 3.5.x and Beats releases
-- **THEN** the step uses those versions and makes no further attempts
+The release workflow SHALL authenticate its lookup for the highest published
+stable OpenSSL 3.5.x version and latest stable Beats release with `GITHUB_TOKEN`.
+It SHALL attempt each lookup independently up to three times, with a per-request
+timeout and a total budget of no more than 35 seconds per component.
+Only valid stable `X.Y.Z` releases, in the 3.5 series for OpenSSL, SHALL be accepted
+from a successful HTTP response.
 
-#### Scenario: Transient failure recovers
-- **WHEN** the first attempt for a component returns no version and a later attempt within the 3 attempts returns one
-- **THEN** the step uses the upstream version and does not use the fallback
+#### Scenario: Successful lookup
+- **WHEN** a lookup returns a valid release on any attempt
+- **THEN** that component uses the upstream version and makes no more attempts
 
-#### Scenario: All attempts fail
-- **WHEN** all 3 attempts for a component return no version
-- **THEN** the lookup for that component is treated as failed and the fallback requirement applies
+#### Scenario: Lookup fails
+- **WHEN** all three attempts fail or return no valid version for a component
+- **THEN** the workflow tries the fallback for only that component
 
-#### Scenario: One component fails, the other succeeds
-- **WHEN** the OpenSSL lookup succeeds and the Beats lookup fails after 3 attempts (or the reverse)
-- **THEN** the successful component uses its upstream version and only the failed component uses its fallback
+### Requirement: Visible Fallback To Stored Version
 
-### Requirement: Fallback To Stored Last-Known-Good Version
-When the upstream lookup for a component fails, the `Resolve component versions`
-step SHALL use the repository variable for that component
-(`FALLBACK_VERSION_OPENSSL` or `FALLBACK_VERSION_BEATS`) and the build SHALL
-proceed. If the lookup failed and the variable is unset or empty, the step SHALL
-fail the run with an error naming the missing variable.
+When the upstream lookup fails, the build SHALL use the corresponding repository
+variable, `FALLBACK_VERSION_OPENSSL` or `FALLBACK_VERSION_BEATS`, and identify the
+component and version in a run warning and job summary. If the variable is
+missing, empty, or invalid, the build SHALL fail with an error naming the
+variable. The build SHALL record each resolved version and its source.
 
-#### Scenario: Fallback is used
-- **WHEN** the OpenSSL lookup fails and `FALLBACK_VERSION_OPENSSL` is set
-- **THEN** the build proceeds with the version stored in `FALLBACK_VERSION_OPENSSL`
+#### Scenario: Mixed sources
+- **WHEN** OpenSSL resolves from upstream but the Beats lookup fails and its fallback is valid
+- **THEN** only Beats uses fallback and gets a warning and summary entry
 
-#### Scenario: Fallback variable missing
-- **WHEN** the Beats lookup fails and `FALLBACK_VERSION_BEATS` is unset or empty
-- **THEN** the step exits non-zero with an error naming `FALLBACK_VERSION_BEATS` and no image is built or published
-
-### Requirement: Fallback Use Is Visible On The Run
-Whenever a fallback version is used, the run SHALL carry a GitHub Actions warning
-annotation and a job-summary entry that name the component and the fallback version
-used. A log line alone SHALL NOT be the only signal.
-
-#### Scenario: Fallback used for one component
-- **WHEN** the build uses the fallback for Beats
-- **THEN** the run page shows a warning annotation and a job-summary line stating that Beats used the fallback version and what that version is
-
-#### Scenario: No fallback used
-- **WHEN** both components resolve from upstream
-- **THEN** no fallback warning annotation or summary entry is emitted
-
-### Requirement: Downgrade Guard
-Before the image is built, the `build` job SHALL compare each upstream-resolved
-version with the stored fallback variable for that component. If the upstream
-version is older, the run SHALL fail without building or publishing, and the error
-SHALL state both versions and that a maintainer permits a deliberate downgrade by
-lowering the variable by hand. The guard SHALL apply to every trigger, including
-`pull_request`.
-
-#### Scenario: Upstream is older than stored
-- **WHEN** upstream resolves Beats `9.4.2` and `FALLBACK_VERSION_BEATS` is `9.4.4`
-- **THEN** the run fails before the build step, nothing is pushed, and the error names both versions and the manual variable edit
-
-#### Scenario: Upstream equals stored
-- **WHEN** the upstream-resolved version equals the stored fallback version
-- **THEN** the guard passes and the build proceeds
-
-#### Scenario: Upstream is newer than stored
-- **WHEN** the upstream-resolved version is newer than the stored fallback version
-- **THEN** the guard passes and the build proceeds
-
-#### Scenario: Comparison is numeric per version part
-- **WHEN** upstream resolves OpenSSL `3.5.10` and `FALLBACK_VERSION_OPENSSL` is `3.5.9`
-- **THEN** `3.5.10` is treated as newer and the guard passes
-
-#### Scenario: Stored variable is empty
-- **WHEN** a component resolves from upstream and its fallback variable is unset or empty
-- **THEN** the guard passes for that component
-
-#### Scenario: Maintainer permits a downgrade
-- **WHEN** a maintainer lowers `FALLBACK_VERSION_BEATS` to the version upstream now resolves
-- **THEN** the next run passes the guard and publishes that version
-
-#### Scenario: Guard on a pull request
-- **WHEN** a `pull_request` run resolves a version older than the stored fallback
-- **THEN** the run fails the same way and nothing is pushed
+#### Scenario: Fallback unavailable
+- **WHEN** a component needs fallback and its variable is missing, empty, or invalid
+- **THEN** the run fails with the variable name and does not build or publish the image
 
 ### Requirement: Image Verified Before Publish
-The `build` job SHALL verify the built image before pushing any tag. Verification
-SHALL confirm that `openssl list -providers` in the image lists the FIPS provider
-and that `filebeat version` in the image reports the Beats version the build
-resolved. If either check fails, the run SHALL fail and no tag SHALL be pushed to
-ghcr.io or ECR.
 
-#### Scenario: Verification passes
-- **WHEN** the image lists the FIPS provider and `filebeat version` matches the resolved Beats version
-- **THEN** the image is pushed to ghcr.io `:latest` and ECR `:<run-number>` and `:latest`
+The workflow SHALL verify the candidate's OpenSSL executable and loaded library
+versions, Filebeat version, and Metricbeat version against the resolved
+versions. It SHALL confirm that the `fips` provider is active. A failed check
+SHALL prevent publishing. The eligible publishing job SHALL use the same
+verified image, not a rebuild.
 
-#### Scenario: FIPS provider missing
-- **WHEN** `openssl list -providers` in the built image does not list the FIPS provider
-- **THEN** the run fails, nothing is pushed, and the previously published `:latest` is unchanged
+#### Scenario: Version mismatch or inactive provider
+- **WHEN** a version check fails or the FIPS provider is not active
+- **THEN** the run fails and pushes no image tags
 
-#### Scenario: Beats version mismatch
-- **WHEN** `filebeat version` in the built image reports a version different from the resolved Beats version
-- **THEN** the run fails, nothing is pushed, and the error states both versions
+#### Scenario: Verified image handoff
+- **WHEN** an eligible run verifies an image
+- **THEN** the publisher loads and checks the identity of that image before using it
+
+### Requirement: Production Publishing Limited To Main
+
+Only a scheduled run, push, or manual dispatch on `refs/heads/main` SHALL be
+eligible to publish, except that fallback drills SHALL NOT publish. The
+publishing job SHALL be the only automatic writer of the production release
+tags. PR, non-`main` dispatch, and drill runs SHALL NOT push image tags, mint
+the App token, or update fallback variables.
+
+#### Scenario: Pull request or non-main dispatch
+- **WHEN** a pull request or non-main dispatch produces a valid candidate
+- **THEN** it verifies the image locally and does not publish or write variables
+
+### Requirement: Production Downgrade Guard
+
+The publishing job SHALL serialize baseline reads, comparisons, pushes, and
+fallback updates across releases. Before pushing, it SHALL inspect each registry's
+current `:latest` image by digest and reject an unreadable baseline or any
+candidate with older installed OpenSSL or Beats. This applies to every
+candidate, including fallback builds. Intentional downgrades require a separate
+authorized procedure, not a fallback variable edit.
+
+#### Scenario: Stale fallback after update failure
+- **WHEN** a newer image was published, its fallback update failed, and a later run builds with the older fallback
+- **THEN** the later run fails without pushing, with an error identifying the registry, component, and versions
+
+#### Scenario: Overlapping releases
+- **WHEN** a candidate reaches the guard after another run published a newer component version
+- **THEN** the guard uses the newly published image as its baseline and blocks the older candidate
+
+#### Scenario: Registries differ
+- **WHEN** ECR and GHCR serve different versions because of a partial promotion
+- **THEN** the candidate must meet the installed version of each component in both registries
+
+#### Scenario: Versions compare numerically
+- **WHEN** the candidate has OpenSSL `3.5.10` and the published images have OpenSSL `3.5.9`
+- **THEN** the OpenSSL comparison passes
+
+#### Scenario: Baseline unavailable
+- **WHEN** either current production tag or its installed versions cannot be confirmed
+- **THEN** the run fails before pushing and identifies the unavailable baseline
 
 ### Requirement: Automatic Fallback Update
-After a verified push, the `build` job SHALL update each fallback variable
-independently when that component's version was resolved from upstream and is
-strictly newer than the stored value, or when the stored value is unset or empty.
-A version that came from the fallback SHALL NOT be written.
 
-#### Scenario: New upstream version recorded
-- **WHEN** a run on `main` publishes an image with upstream-resolved OpenSSL newer than `FALLBACK_VERSION_OPENSSL`
-- **THEN** `FALLBACK_VERSION_OPENSSL` is set to that version
+After both production `:latest` tags publish, the publishing job SHALL read
+each upstream-sourced component's current variable and set it independently
+only if absent, empty, or strictly older. It SHALL NOT write fallback-sourced
+versions. It SHALL use a short-lived GitHub App token scoped to this repository
+and Variables write, not a personal access token. If neither source is upstream,
+it SHALL skip credential checks, token minting, and variable API calls.
 
-#### Scenario: Components update independently
-- **WHEN** the published Beats version is newer than its variable and the published OpenSSL version equals its variable
-- **THEN** only `FALLBACK_VERSION_BEATS` is written
+#### Scenario: One new version
+- **WHEN** both tags publish, upstream Beats is newer than its stored value, and OpenSSL is unchanged or came from fallback
+- **THEN** only the Beats variable is written
 
-#### Scenario: Nothing new
-- **WHEN** both published versions equal their stored variables
-- **THEN** neither variable is written and the run succeeds
+#### Scenario: Variable missing
+- **WHEN** both tags publish and an upstream-sourced component's variable is absent or empty
+- **THEN** that variable is set to the verified version
 
-#### Scenario: Version came from fallback
-- **WHEN** a component's version in the published image came from its fallback variable
-- **THEN** that component's variable is not written
+#### Scenario: Equal or newer values stored
+- **WHEN** both tags publish and each stored variable is at least as new as the corresponding upstream-sourced version
+- **THEN** neither variable is written and the update succeeds
 
-#### Scenario: Stored variable empty
-- **WHEN** a component resolved from upstream and its variable is unset or empty
-- **THEN** the variable is set to the published version
+#### Scenario: Promotion incomplete
+- **WHEN** either production tag fails to publish
+- **THEN** neither fallback variable is written
 
-#### Scenario: Build or verification failed
-- **WHEN** the build, verification, or push fails
-- **THEN** no fallback variable is written
+#### Scenario: Only fallbacks used
+- **WHEN** an eligible release publishes with fallback versions for both components
+- **THEN** the job makes no App credential check or variable API call
 
-### Requirement: Fallback Update Limited To Main-Branch Runs
-Fallback variables SHALL be written only by runs triggered by `schedule`, `push`
-to `main`, or `workflow_dispatch` on the `main` branch. `pull_request` runs and
-`workflow_dispatch` runs on any other branch SHALL NOT write them.
+### Requirement: Fallback Update Failure Is Visible
 
-#### Scenario: Scheduled run
-- **WHEN** a scheduled run publishes a newer upstream-resolved version
-- **THEN** the fallback variable is updated
+If the job cannot authenticate, read, or complete a required fallback update,
+it SHALL fail with an actionable error and SHALL NOT revert already published
+images or completed writes. An invalid non-empty stored version SHALL be treated
+as a configuration error rather than overwritten.
 
-#### Scenario: Pull request run
-- **WHEN** a `pull_request` run builds with a newer upstream-resolved version
-- **THEN** no fallback variable is written and the update step is skipped without failing the run
+#### Scenario: Variable write fails after publication
+- **WHEN** the API rejects a variable write after both production tags publish
+- **THEN** the publishing job fails, names the variable, and leaves the published images in place
 
-#### Scenario: Dispatch from a non-main branch
-- **WHEN** `workflow_dispatch` runs on a branch other than `main`
-- **THEN** no fallback variable is written and the update step is skipped without failing the run
+### Requirement: Verify-Only Fallback Drill
 
-### Requirement: Fallback Update Uses A Short-Lived GitHub App Token
-The fallback update SHALL authenticate with a short-lived installation token
-minted during the run from a GitHub App that has repository Variables write
-permission, using an App ID and private key stored as secrets. A personal access
-token SHALL NOT be used.
+The release workflow SHALL accept a `workflow_dispatch` boolean input
+`force_fallback`, default false. Setting it to true SHALL skip both upstream
+lookups and run through fallback resolution and image verification without
+publishing or updating any variables. It SHALL have no effect on other triggers.
 
-#### Scenario: Token minted for the update
-- **WHEN** a run that is allowed to write reaches the fallback update
-- **THEN** it mints an installation token from the App secrets and uses it to write the variables
-
-#### Scenario: Run that may not write
-- **WHEN** a `pull_request` run executes
-- **THEN** no App token is minted
-
-### Requirement: Fallback Update Failure Fails The Build Job
-If a run that is allowed to write cannot complete the fallback update — because the
-App secrets are missing, the token cannot be minted, or the variable write is
-rejected — the `build` job SHALL fail with an error stating the cause. The already
-published image SHALL remain published, and the `beats-cve-report` job SHALL still
-run for that image.
-
-#### Scenario: App secrets missing
-- **WHEN** a run on `main` reaches the fallback update and the App ID or private key secret is absent
-- **THEN** the `build` job fails with an error naming the missing secret
-
-#### Scenario: Variable write rejected
-- **WHEN** the variable write returns an error
-- **THEN** the `build` job fails and the error identifies the variable that could not be written
-
-#### Scenario: CVE report still runs
-- **WHEN** the `build` job fails only at the fallback update, after the image was pushed
-- **THEN** the `beats-cve-report` job runs against the published image
-
-#### Scenario: Build failed before push
-- **WHEN** the `build` job fails before the image is pushed
-- **THEN** the `beats-cve-report` job does not run
-
-### Requirement: Fallback Drill Input
-`build.yml` SHALL accept a `workflow_dispatch` boolean input, default false, that
-makes the `Resolve component versions` step treat the upstream OpenSSL and Beats
-lookups as failed, so the fallback path can be exercised on demand. The input SHALL
-have no effect on any other trigger.
-
-#### Scenario: Drill run
-- **WHEN** the workflow is dispatched with the drill input set to true
-- **THEN** both components use their fallback variables, the fallback warning annotation and summary entry appear, and no fallback variable is written
-
-#### Scenario: Drill with a missing variable
-- **WHEN** the workflow is dispatched with the drill input set to true and a fallback variable is unset or empty
-- **THEN** the run fails with the error naming the missing variable
-
-#### Scenario: Input not set
-- **WHEN** the workflow runs on `schedule`, `push`, `pull_request`, or a dispatch with the input left false
-- **THEN** version lookup behaves normally
+#### Scenario: Drill on main
+- **WHEN** a manual dispatch on `main` enables the drill and both fallback values are valid
+- **THEN** both components use fallback, emit warnings and summary entries, and the run verifies but does not publish the image
