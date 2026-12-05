@@ -62,16 +62,41 @@ config — editing it changes which providers the image loads by default.
 
 All three workflows target AWS ECR + ghcr.io:
 
-- **`build.yml`** — Production pipeline. Triggers: weekly Mon 10:00 UTC, push to main,
-  PRs to main, manual dispatch. Two jobs:
-  - `build` — resolves component versions (Alpine digest, latest OpenSSL 3.5.x, latest
-    Beats release), builds with buildx local cache (`.buildx-cache/`), pushes to
-    `ghcr.io/izgateway/alpine-node-openssl-fips:latest` and ECR `:<run-number>` + `:latest`.
-    Captures the installed Beats version by running `filebeat version` against the build.
-  - `beats-cve-report` — skipped on PRs (no ECR push to scan). Polls ECR Enhanced Scan
-    until ACTIVE, pulls findings, filters to `filebeat|metricbeat` packages via jq,
-    generates JSON+CSV, diffs against the most recent dated report on the `cve-reports`
-    branch, emails Elastic security on scheduled runs, commits the report to `cve-reports`.
+- **`build.yml`** — Production pipeline. Triggers: daily 10:00 UTC, push to main,
+  PRs to main, manual dispatch. Four jobs:
+  - `build` — runs for every trigger and never pushes. Resolves component versions
+    (Alpine digest, highest stable OpenSSL 3.5.x, latest stable Beats) with authenticated
+    `api.github.com` lookups, 3 attempts each. If a lookup fails it uses the repo variable
+    `FALLBACK_VERSION_OPENSSL` / `FALLBACK_VERSION_BEATS` and puts a warning on the run.
+    Builds with buildx local cache (`.buildx-cache/`), then verifies the loaded image:
+    OpenSSL executable and library versions, the `fips` provider active, Filebeat and
+    Metricbeat versions. On runs allowed to publish it hands the verified image to
+    `publish` as a short-lived artifact.
+  - `publish` — only for schedule, push, or dispatch on `main` (never PRs, other
+    branches, or a `force_fallback` drill). Runs in one serialized concurrency group.
+    Loads the verified image (no rebuild), then the **downgrade guard** pulls what
+    ECR and GHCR currently serve as `:latest` and
+    refuses to publish if the candidate's OpenSSL or Beats is older than either, or if
+    either baseline cannot be read. Pushes ECR `:<run-number>` + `:latest`, then
+    `ghcr.io/izgateway/alpine-node-openssl-fips:latest`.
+  - `update-fallbacks` — after a successful publish, raises each fallback variable
+    that is older than a version resolved from upstream, using a GitHub App token
+    (`VERSION_UPDATER_APP_CLIENT_ID` / `VERSION_UPDATER_APP_PRIVATE_KEY` repository
+    secrets). Skipped when both versions came from fallback. A failure here marks the
+    run failed but does not affect the published image or the CVE report.
+  - `beats-cve-report` — runs when `publish` succeeds and scans the exact image digest
+    it pushed to ECR (not the `:latest` tag). Polls ECR Enhanced Scan until ACTIVE,
+    pulls findings, filters to `filebeat|metricbeat` packages via jq, generates
+    JSON+CSV, diffs against the most recent dated report on the `cve-reports` branch,
+    emails Elastic security on the Monday scheduled run, commits the report to
+    `cve-reports`.
+
+  The fallback variables are outage defaults only. They are not the authority for what
+  may replace `:latest`: the guard compares against the live images, so **editing a
+  fallback variable cannot cause or permit a downgrade**. An intentional rollback needs
+  separate authorization and a manual procedure outside this workflow. The
+  `force_fallback` dispatch input is a verify-only drill: it skips both upstream
+  lookups, builds and verifies with the fallback variables, and publishes nothing.
 - **`build-snapshot.yml`** — Same shape as `build.yml` but Mon 08:00 UTC (intentionally
   *before* the release build), targeting upcoming Beats SNAPSHOT versions. Builds into ECR
   repo `alpine-node-openssl-fips-snapshot` tagged `future-beats` (never `:latest`). Reports
@@ -87,12 +112,19 @@ All three workflows target AWS ECR + ghcr.io:
 - `beats-cve-email.sh` — builds the HTML email body. Optional 6th positional arg is the
   label suffix the snapshot workflow passes ("SNAPSHOT").
 
+- `release-lib.sh` — shell functions sourced by `build.yml`: version validation and
+  comparison, upstream lookup with retry and fallback, image probes, the downgrade
+  check, and the fallback-update decision. `test-release-lib.sh` exercises them with
+  stub `curl`/`docker` commands; run it locally after editing the library.
+
 ### Trigger gating to remember
 
-The email + cve-reports commit steps in `build.yml` run only when
-`github.event_name == 'schedule'` **or** the repo variable `BEATS_CVE_TEST_EMAIL` is set.
-Set that variable to your own address to dry-run the email path on a manual dispatch, then
-unset it. Without it, `workflow_dispatch` runs build + scan + artifact upload but skips
+The email + cve-reports commit steps in `build.yml` run only on the Monday scheduled
+run (`github.event.schedule == '0 10 * * 1'`) **or** when the repo variable
+`BEATS_CVE_TEST_EMAIL` is set.
+Set that variable to your own address to dry-run the email path on a manual dispatch
+from `main`, then unset it. A dispatch from another branch does not publish, so it
+produces no report and no email. Without it, `workflow_dispatch` runs build + scan + artifact upload but skips
 email and the branch commit. The `full_report` dispatch input bypasses the baseline diff
 and includes every current CVE.
 

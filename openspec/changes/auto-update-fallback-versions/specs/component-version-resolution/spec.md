@@ -68,8 +68,8 @@ the App token, or update fallback variables.
 
 ### Requirement: Production Downgrade Guard
 
-The publishing job SHALL serialize baseline reads, comparisons, pushes, and
-fallback updates across releases. Before pushing, it SHALL inspect each registry's
+The publishing job SHALL serialize baseline reads, comparisons, and pushes
+across releases. Before pushing, it SHALL inspect each registry's
 current `:latest` image by digest and reject an unreadable baseline or any
 candidate with older installed OpenSSL or Beats. This applies to every
 candidate, including fallback builds. Intentional downgrades require a separate
@@ -97,12 +97,12 @@ authorized procedure, not a fallback variable edit.
 
 ### Requirement: Automatic Fallback Update
 
-After both production `:latest` tags publish, the publishing job SHALL read
-each upstream-sourced component's current variable and set it independently
-only if absent, empty, or strictly older. It SHALL NOT write fallback-sourced
-versions. It SHALL use a short-lived GitHub App token scoped to this repository
-and Variables write, not a personal access token. If neither source is upstream,
-it SHALL skip credential checks, token minting, and variable API calls.
+After both production `:latest` tags publish, a separate fallback update job
+SHALL read each upstream-sourced component's current variable and set it
+independently only if absent, empty, or strictly older. It SHALL NOT write
+fallback-sourced versions. It SHALL use a short-lived GitHub App token for an
+App that holds only repository Variables write on this repository, not a
+personal access token. If neither source is upstream, the job SHALL NOT run.
 
 #### Scenario: One new version
 - **WHEN** both tags publish, upstream Beats is newer than its stored value, and OpenSSL is unchanged or came from fallback
@@ -122,18 +122,27 @@ it SHALL skip credential checks, token minting, and variable API calls.
 
 #### Scenario: Only fallbacks used
 - **WHEN** an eligible release publishes with fallback versions for both components
-- **THEN** the job makes no App credential check or variable API call
+- **THEN** the fallback update job is skipped and makes no App credential check or variable API call
 
 ### Requirement: Fallback Update Failure Is Visible
 
-If the job cannot authenticate, read, or complete a required fallback update,
-it SHALL fail with an actionable error and SHALL NOT revert already published
-images or completed writes. An invalid non-empty stored version SHALL be treated
-as a configuration error rather than overwritten.
+If the fallback update job cannot authenticate, read, or complete a required
+update, it SHALL fail with an actionable error, which marks the run failed. It
+SHALL NOT revert already published images or completed writes, and it SHALL NOT
+prevent the CVE report for the published image. An invalid non-empty stored
+version SHALL be treated as a configuration error rather than overwritten.
 
 #### Scenario: Variable write fails after publication
 - **WHEN** the API rejects a variable write after both production tags publish
-- **THEN** the publishing job fails, names the variable, and leaves the published images in place
+- **THEN** the fallback update job fails, names the variable, and leaves the published images in place
+
+#### Scenario: Credentials missing
+- **WHEN** the App client ID or private key secret is not set
+- **THEN** the fallback update job fails with an error naming the missing secret
+
+#### Scenario: Report unaffected
+- **WHEN** the fallback update job fails
+- **THEN** the run is marked failed and `beats-cve-report` still runs for the published image
 
 ### Requirement: Verify-Only Fallback Drill
 
