@@ -42,6 +42,8 @@ downgrade even when the fallback values are stale, missing, or manually edited.
 ### Modified Capabilities
 
 - `daily-cve-scan`: trigger on a successful publish and use that image digest.
+- `weekly-email-report`: the Beats version in the report is the resolved version,
+  confirmed against Filebeat and Metricbeat in the built image.
 
 ## Impact
 
