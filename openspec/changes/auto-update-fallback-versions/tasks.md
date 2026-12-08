@@ -5,6 +5,8 @@ isolated environment that cannot publish to production or send real CVE alerts.
 
 ## 1. Production Setup
 
+Step-by-step instructions for 1.1 and 1.2: `docs/fallback-updater-app.md`.
+
 - [ ] 1.1 Create an IZGateway-owned GitHub App with repository Variables read
   and write as its only configurable repository permission and no webhook.
   Install it on this repository only.

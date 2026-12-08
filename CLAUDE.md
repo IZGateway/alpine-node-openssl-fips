@@ -83,7 +83,8 @@ All three workflows target AWS ECR + ghcr.io:
     that is older than a version resolved from upstream, using a GitHub App token
     (`VERSION_UPDATER_APP_CLIENT_ID` / `VERSION_UPDATER_APP_PRIVATE_KEY` repository
     secrets). Skipped when both versions came from fallback. A failure here marks the
-    run failed but does not affect the published image or the CVE report.
+    run failed but does not affect the published image or the CVE report. App setup,
+    failure causes, and key rotation: `docs/fallback-updater-app.md`.
   - `beats-cve-report` — runs when `publish` succeeds and scans the exact image digest
     it pushed to ECR (not the `:latest` tag). Polls ECR Enhanced Scan until ACTIVE,
     pulls findings, filters to `filebeat|metricbeat` packages via jq, generates
