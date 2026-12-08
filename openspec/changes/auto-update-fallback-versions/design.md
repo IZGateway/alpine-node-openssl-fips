@@ -105,11 +105,11 @@ write paths, and let any in-flight runs of the old publisher finish. Once the
 guard is live, do not rerun old publishers against production. Rehearse from a
 branch with a temporary commit that sets `RELEASE_TAG` to a test tag and lets
 that branch publish; revert it before merge. The guard still reads the live
-`:latest` images, and the fallback update is real. Test overlapping candidates, partial promotion,
-update failure followed by a fallback build, and report identity. Do not change
+`:latest` images, and the fallback update is real. Test a full
+release, a retry of only the publish job, a fallback drill, and report identity.
+Cover guard rejections and update failures with the local helper tests. Do not change
 live fallbacks or delete production secrets to force a test.
 
-On the first normal release, equal fallbacks are a successful no-op; both already
-matched the Dec 4 build at review time. Confirm the production report uses the
-published digest. Assign ownership for App key rotation and failure alerts.
+On the first run on `main` that publishes after the merge, equal fallbacks are a
+successful no-op. Confirm the production report uses the published digest.
 Reverting this workflow removes the guard and restores the old downgrade risk.
