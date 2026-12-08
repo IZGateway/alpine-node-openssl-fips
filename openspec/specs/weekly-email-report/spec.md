@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change nightly-beats-cve-scan. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: Trigger Gating
 The email and cve-reports branch commit steps SHALL only execute when triggered
 by schedule, or when the repository variable BEATS_CVE_TEST_EMAIL is set (test
@@ -65,10 +67,17 @@ with full JSON and CSV attachments.
 - **THEN** the full filtered JSON and CSV files are present as attachments
 
 ### Requirement: Beats Version Detection
-The beats version SHALL be captured by running the built image locally in the
-build job and passed as a job output to the CVE report job.
+
+The Beats version passed to the CVE report job SHALL be the version the build
+job resolved. The build job SHALL confirm that version by running the built
+image locally: `filebeat version` and `metricbeat version` SHALL both report
+it, and the build SHALL fail if either differs. The confirmed version SHALL be
+passed as a job output to the CVE report job.
 
 #### Scenario: Version capture
 - **WHEN** the image is built with --load
-- **THEN** docker run /usr/bin/filebeat version succeeds and the version string is set as a job output consumed by the beats-cve-report job
+- **THEN** the build job runs `filebeat version` and `metricbeat version` in the image, confirms that both report the resolved version, and sets that version as a job output consumed by the beats-cve-report job
 
+#### Scenario: Installed version differs
+- **WHEN** Filebeat or Metricbeat in the built image reports a version other than the resolved version
+- **THEN** the build job fails and no version is passed to the beats-cve-report job
