@@ -30,7 +30,7 @@ env:
   CANDIDATE_IMAGE: alpine-node-openssl-fips:candidate
   # Tag the publish job moves in ECR and GHCR. The downgrade guard always reads
   # :latest, whatever this is set to.
-  RELEASE_TAG: latest
+  RELEASE_TAG: test-latest
 
 jobs:
   # Builds and verifies the image for every trigger. This job holds no registry
@@ -162,7 +162,7 @@ jobs:
     # Pull requests, other branches, and drills stop here.
     - name: Export verified image
       id: export-image
-      if: ${{ contains(fromJSON('["schedule","push","workflow_dispatch"]'), github.event_name) && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.force_fallback) }}
+      if: ${{ contains(fromJSON('["schedule","push","workflow_dispatch"]'), github.event_name) && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/IGDD-3801') && !(github.event_name == 'workflow_dispatch' && inputs.force_fallback) }}
       run: |
         mkdir -p "$RUNNER_TEMP/release-image"
         docker save "$CANDIDATE_IMAGE" -o "$RUNNER_TEMP/release-image/image.tar"
@@ -184,7 +184,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     needs: build
-    if: ${{ contains(fromJSON('["schedule","push","workflow_dispatch"]'), github.event_name) && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.force_fallback) && needs.build.outputs.artifact_id != '' }}
+    if: ${{ contains(fromJSON('["schedule","push","workflow_dispatch"]'), github.event_name) && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/IGDD-3801') && !(github.event_name == 'workflow_dispatch' && inputs.force_fallback) && needs.build.outputs.artifact_id != '' }}
     concurrency:
       group: production-release
       cancel-in-progress: false
