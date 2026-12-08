@@ -1,7 +1,9 @@
 # Tasks
 
-Jira: IGDD-3801. Perform destructive or failure-injection tests only in an
-isolated environment that cannot publish to production or send real CVE alerts.
+Jira: IGDD-3801. Test the release path from a branch with a temporary commit
+that sets `RELEASE_TAG` to a test tag and lets that branch publish. Revert that
+commit before merge. Do not change production variables, secrets, or `:latest`
+to force a test.
 
 ## 1. Production Setup
 
@@ -10,7 +12,7 @@ Step-by-step instructions for 1.1 and 1.2: `docs/fallback-updater-app.md`.
 - [ ] 1.1 Create an IZGateway-owned GitHub App with repository Variables read
   and write as its only configurable repository permission and no webhook.
   Install it on this repository only.
-- [ ] 1.2 Add the App client ID and private key as repository secrets
+- [x] 1.2 Add the App client ID and private key as repository secrets
   `VERSION_UPDATER_APP_CLIENT_ID` and `VERSION_UPDATER_APP_PRIVATE_KEY`. No GitHub
   environment is used. Check for other automatic writers to the two production
   `:latest` tags.
@@ -50,7 +52,7 @@ Step-by-step instructions for 1.1 and 1.2: `docs/fallback-updater-app.md`.
   variables, and update independently. Test equal values (no write), a missing
   value (create), newer stored values (no write), and a rejected read or write
   (job fails, run is marked failed, image stays published).
-- [ ] 3.5 In isolation, queue older and newer candidates so the older candidate
+- [ ] 3.5 From a test branch that publishes only a test tag, queue older and newer candidates so the older candidate
   reaches the guard after the newer promotion. Also fail an update after a
   successful promotion and force an upstream outage on the next eligible build.
   Confirm stale fallbacks do not move either tag backward.

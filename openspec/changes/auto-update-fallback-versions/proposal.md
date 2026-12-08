@@ -28,8 +28,9 @@ downgrade even when the fallback values are stale, missing, or manually edited.
   A failed update fails the release run without reverting the published image.
 - Run the CVE report against the exact ECR digest published by the run. The
   fallback update is a separate job, so its failure does not stop the report.
-- Add a verify-only `force_fallback` dispatch input. Run failure tests in an
-  isolated environment, not by changing production variables or credentials.
+- Add a verify-only `force_fallback` dispatch input. Run release-path tests
+  from a branch that publishes only a test tag, not by changing production
+  variables or credentials.
 
 ## Capabilities
 

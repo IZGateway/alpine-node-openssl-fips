@@ -102,9 +102,10 @@ schedule and email conditions.
 
 Before merging, provision the App and its two repository secrets, check the registry
 write paths, and let any in-flight runs of the old publisher finish. Once the
-guard is live, do not rerun old publishers against production. Rehearse in an
-isolated environment with separate repositories,
-variables, and credentials. Test overlapping candidates, partial promotion,
+guard is live, do not rerun old publishers against production. Rehearse from a
+branch with a temporary commit that sets `RELEASE_TAG` to a test tag and lets
+that branch publish; revert it before merge. The guard still reads the live
+`:latest` images, and the fallback update is real. Test overlapping candidates, partial promotion,
 update failure followed by a fallback build, and report identity. Do not change
 live fallbacks or delete production secrets to force a test.
 
