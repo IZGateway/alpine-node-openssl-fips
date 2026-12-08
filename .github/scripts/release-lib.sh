@@ -194,12 +194,14 @@ probe_image() {
     echo "probe: 'filebeat version' failed in ${image}: ${out}" >&2
     return 1
   fi
-  filebeat=$(sed -n 's/^filebeat version \([0-9][0-9.]*\).*/\1/p' <<<"$out" | head -n1)
+  # Take the whole version token, so a suffix such as -SNAPSHOT fails
+  # valid_version instead of being read as the stable version.
+  filebeat=$(sed -n 's/^filebeat version \([^ ]*\) .*/\1/p' <<<"$out" | head -n1)
   if ! out=$(docker run --rm --entrypoint metricbeat "$image" version 2>&1); then
     echo "probe: 'metricbeat version' failed in ${image}: ${out}" >&2
     return 1
   fi
-  metricbeat=$(sed -n 's/^metricbeat version \([0-9][0-9.]*\).*/\1/p' <<<"$out" | head -n1)
+  metricbeat=$(sed -n 's/^metricbeat version \([^ ]*\) .*/\1/p' <<<"$out" | head -n1)
   if ! valid_version "$filebeat" || ! valid_version "$metricbeat"; then
     echo "probe: could not read the Filebeat ('${filebeat}') and Metricbeat ('${metricbeat}') versions in ${image}" >&2
     return 1

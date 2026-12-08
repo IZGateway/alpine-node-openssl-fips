@@ -218,6 +218,11 @@ reset_probe
 echo "metricbeat version 9.5.6 (amd64), libbeat 9.5.6" >"$STUB_DIR/metricbeat-version.out"
 check "probe rejects filebeat/metricbeat mismatch" 1 "$(status probe_image img)"
 reset_probe
+echo "metricbeat version 9.5.7-SNAPSHOT (amd64), libbeat 9.5.7-SNAPSHOT" >"$STUB_DIR/metricbeat-version.out"
+check "probe rejects a SNAPSHOT metricbeat next to a stable filebeat" 1 "$(status probe_image img)"
+echo "filebeat version 9.5.7-SNAPSHOT (amd64), libbeat 9.5.7-SNAPSHOT" >"$STUB_DIR/filebeat-version.out"
+check "probe rejects SNAPSHOT beats" 1 "$(status probe_image img)"
+reset_probe
 echo 1 >"$STUB_DIR/filebeat-version.rc"
 check "probe rejects failing command despite output" 1 "$(status probe_image img)"
 reset_probe
