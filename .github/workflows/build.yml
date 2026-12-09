@@ -20,13 +20,32 @@ on:
         description: 'Send full CVE list in email (ignore baseline diff)'
         type: boolean
         default: false
-  
+      force_fallback:
+        description: 'Fallback drill: skip the upstream OpenSSL/Beats lookups, build and verify with the fallback variables, publish nothing'
+        type: boolean
+        default: false
+
+env:
+  # Local tag of the image under test. It is never pushed under this name.
+  CANDIDATE_IMAGE: alpine-node-openssl-fips:candidate
+  # Tag the publish job moves in ECR and GHCR. The downgrade guard always reads
+  # :latest, whatever this is set to.
+  RELEASE_TAG: latest
+
 jobs:
+  # Builds and verifies the image for every trigger. This job holds no registry
+  # or variable write credentials and never pushes a tag.
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
-      beats_version: ${{ steps.beats-version.outputs.version }}
-      ecr_registry: ${{ steps.login-ecr.outputs.registry }}
+      openssl_version: ${{ steps.versions.outputs.openssl }}
+      openssl_source: ${{ steps.versions.outputs.openssl_source }}
+      beats_version: ${{ steps.versions.outputs.beats }}
+      beats_source: ${{ steps.versions.outputs.beats_source }}
+      image_id: ${{ steps.verify.outputs.image_id }}
+      artifact_id: ${{ steps.upload-image.outputs.artifact-id }}
 
     steps:
     - name: Checkout the software  
@@ -35,38 +54,36 @@ jobs:
     - name: Resolve component versions
       id: versions
       env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         FALLBACK_VERSION_OPENSSL: ${{ vars.FALLBACK_VERSION_OPENSSL }}
         FALLBACK_VERSION_BEATS: ${{ vars.FALLBACK_VERSION_BEATS }}
+        # Only a manual dispatch can turn the drill on.
+        FORCE_FALLBACK: ${{ github.event_name == 'workflow_dispatch' && inputs.force_fallback }}
       run: |
+        source .github/scripts/release-lib.sh
+
         # Alpine: resolve amd64 digest so any base-image package update busts the cache
         ALPINE_VERSION=3.23
         ALPINE_DIGEST=$(docker manifest inspect alpine:${ALPINE_VERSION} | jq -r '.manifests[] | select(.platform.architecture == "amd64" and .platform.os == "linux") | .digest')
         echo "alpine_ref=${ALPINE_VERSION}@${ALPINE_DIGEST}" >> $GITHUB_OUTPUT
         echo "alpine_key=$(echo $ALPINE_DIGEST | sed 's/sha256://' | cut -c1-12)" >> $GITHUB_OUTPUT
 
-        # OpenSSL: resolve latest 3.5.x release
-        OPENSSL_VERSION=$(curl -s https://api.github.com/repos/openssl/openssl/releases | jq -r '[.[] | select(.tag_name | startswith("openssl-3.5.")) | .tag_name] | first // ""' | sed 's/^openssl-//')
-        if [ -z "$OPENSSL_VERSION" ]; then
-          if [ -z "$FALLBACK_VERSION_OPENSSL" ]; then
-            echo "ERROR: Failed to fetch OpenSSL version and repository variable FALLBACK_VERSION_OPENSSL is unset or empty" >&2
-            exit 1
-          fi
-          echo "WARNING: Failed to fetch OpenSSL version, using fallback ${FALLBACK_VERSION_OPENSSL}"
-          OPENSSL_VERSION="${FALLBACK_VERSION_OPENSSL}"
-        fi
-        echo "openssl=${OPENSSL_VERSION}" >> $GITHUB_OUTPUT
-
-        # Beats: resolve latest release
-        BEATS_VERSION=$(curl -s https://api.github.com/repos/elastic/beats/releases/latest | jq -r '.tag_name // empty' | sed 's/^v//')
-        if [ -z "$BEATS_VERSION" ]; then
-          if [ -z "$FALLBACK_VERSION_BEATS" ]; then
-            echo "ERROR: Failed to fetch Beats version and repository variable FALLBACK_VERSION_BEATS is unset or empty" >&2
-            exit 1
-          fi
-          echo "WARNING: Failed to fetch Beats version, using fallback ${FALLBACK_VERSION_BEATS}"
-          BEATS_VERSION="${FALLBACK_VERSION_BEATS}"
-        fi
-        echo "beats=${BEATS_VERSION}" >> $GITHUB_OUTPUT
+        # OpenSSL (highest stable 3.5.x) and Beats (latest stable) resolve
+        # independently: authenticated lookup, 3 attempts, then the repository
+        # fallback variable. resolve_component emits the fallback warning and
+        # fails with the variable name if neither source gives a valid version.
+        resolve_component openssl "$FALLBACK_VERSION_OPENSSL" FALLBACK_VERSION_OPENSSL "$FORCE_FALLBACK" || exit 1
+        OPENSSL_VERSION="$RESOLVED_VERSION"
+        OPENSSL_SOURCE="$RESOLVED_SOURCE"
+        resolve_component beats "$FALLBACK_VERSION_BEATS" FALLBACK_VERSION_BEATS "$FORCE_FALLBACK" || exit 1
+        BEATS_VERSION="$RESOLVED_VERSION"
+        BEATS_SOURCE="$RESOLVED_SOURCE"
+        {
+          echo "openssl=${OPENSSL_VERSION}"
+          echo "openssl_source=${OPENSSL_SOURCE}"
+          echo "beats=${BEATS_VERSION}"
+          echo "beats_source=${BEATS_SOURCE}"
+        } >> "$GITHUB_OUTPUT"
 
         # Alpine package index: hash detects any package update (nodejs, nginx, gcc, etc.)
         APK_INDEX_HASH=$(curl -sL https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/APKINDEX.tar.gz | sha256sum | cut -d' ' -f1)
@@ -76,7 +93,7 @@ jobs:
         fi
         echo "apk_index=${APK_INDEX_HASH}" >> $GITHUB_OUTPUT
 
-        echo "Resolved: Alpine=${ALPINE_VERSION}@${ALPINE_DIGEST}, OpenSSL=${OPENSSL_VERSION}, Beats=${BEATS_VERSION}, APK_INDEX=${APK_INDEX_HASH}"
+        echo "Resolved: Alpine=${ALPINE_VERSION}@${ALPINE_DIGEST}, OpenSSL=${OPENSSL_VERSION} (${OPENSSL_SOURCE}), Beats=${BEATS_VERSION} (${BEATS_SOURCE}), APK_INDEX=${APK_INDEX_HASH}"
 
     - name: Restore Docker build cache
       uses: actions/cache@v6
@@ -90,30 +107,9 @@ jobs:
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
 
-    - name: Login to GitHub Repository
-      uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee
-      with:
-        registry: ghcr.io
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Configure AWS credentials
-      uses: aws-actions/configure-aws-credentials@v6
-      with:
-        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-        aws-region: us-east-1
-        
-    - name: Login to Amazon ECR
-      id: login-ecr
-      uses: aws-actions/amazon-ecr-login@v2
-              
     # Cache OpenSSL Build to speed up subsequent builds as fips.so should not change often.
-    # --load makes the image available locally so we can extract the beats version below.
-    - name: Build and push Docker Image with cache
-      env:
-        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-        ECR_REPOSITORY: alpine-node-openssl-fips
+    # --load makes the image available locally so it can be verified. Nothing is pushed here.
+    - name: Build Docker Image with cache
       run: |
         # Create a custom builder to ensure single platform build
         docker buildx create --name single_platform_builder --driver docker-container --use || docker buildx use single_platform_builder
@@ -128,33 +124,314 @@ jobs:
             --build-arg BEATS_VERSION_OVERRIDE=${{ steps.versions.outputs.beats }} \
             --build-arg APK_INDEX_HASH=${{ steps.versions.outputs.apk_index }} \
             --cache-from=type=local,src=.buildx-cache --cache-to=type=local,dest=.buildx-cache,mode=max \
-            -t ghcr.io/izgateway/alpine-node-openssl-fips:latest \
-            -t $ECR_REGISTRY/$ECR_REPOSITORY:${{github.run_number}} \
-            -t $ECR_REGISTRY/$ECR_REPOSITORY:latest \
-            --push .
+            -t "$CANDIDATE_IMAGE" \
+            .
 
-    - name: Capture beats version
-      id: beats-version
+    - name: Verify image
+      id: verify
+      env:
+        EXPECTED_OPENSSL: ${{ steps.versions.outputs.openssl }}
+        EXPECTED_BEATS: ${{ steps.versions.outputs.beats }}
+      run: |
+        source .github/scripts/release-lib.sh
+
+        # OpenSSL executable and loaded library, Filebeat, and Metricbeat
+        if ! probe_image "$CANDIDATE_IMAGE"; then
+          echo "::error title=Image verification failed::Could not read consistent OpenSSL and Beats versions from the built image. Nothing is published."
+          exit 1
+        fi
+        if [ "$PROBE_OPENSSL" != "$EXPECTED_OPENSSL" ]; then
+          echo "::error title=Image verification failed::OpenSSL in the image is ${PROBE_OPENSSL} but the build resolved ${EXPECTED_OPENSSL}. Nothing is published."
+          exit 1
+        fi
+        if [ "$PROBE_BEATS" != "$EXPECTED_BEATS" ]; then
+          echo "::error title=Image verification failed::Filebeat/Metricbeat in the image are ${PROBE_BEATS} but the build resolved ${EXPECTED_BEATS}. Nothing is published."
+          exit 1
+        fi
+        if ! fips_provider_active "$CANDIDATE_IMAGE"; then
+          echo "::error title=Image verification failed::The fips provider is not active in the built image (openssl list -providers). Nothing is published."
+          exit 1
+        fi
+
+        IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE")
+        echo "image_id=${IMAGE_ID}" >> "$GITHUB_OUTPUT"
+        echo "Verified ${IMAGE_ID}: OpenSSL ${PROBE_OPENSSL} (fips provider active), Filebeat and Metricbeat ${PROBE_BEATS}"
+
+    # Hand the verified image to the publish job. Only runs that are allowed to
+    # publish export it: schedule, push, or dispatch on main, and never a drill.
+    # Pull requests, other branches, and drills stop here.
+    - name: Export verified image
+      id: export-image
+      if: ${{ contains(fromJSON('["schedule","push","workflow_dispatch"]'), github.event_name) && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.force_fallback) }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/release-image"
+        docker save "$CANDIDATE_IMAGE" -o "$RUNNER_TEMP/release-image/image.tar"
+        ls -lh "$RUNNER_TEMP/release-image/image.tar"
+
+    - name: Upload verified image
+      id: upload-image
+      if: ${{ steps.export-image.outcome == 'success' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: release-image
+        path: ${{ runner.temp }}/release-image/image.tar
+        retention-days: 1
+        if-no-files-found: error
+
+  # The only automatic writer of the production :latest tags. Serialized so that
+  # the baseline read, the comparison, and the pushes of one release cannot
+  # interleave with another.
+  publish:
+    runs-on: ubuntu-latest
+    needs: build
+    if: ${{ contains(fromJSON('["schedule","push","workflow_dispatch"]'), github.event_name) && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.force_fallback) && needs.build.outputs.artifact_id != '' }}
+    concurrency:
+      group: production-release
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      ecr_digest: ${{ steps.ecr.outputs.digest }}
+
+    env:
+      ECR_REPOSITORY: alpine-node-openssl-fips
+      GHCR_IMAGE: ghcr.io/izgateway/alpine-node-openssl-fips
+      CANDIDATE_OPENSSL: ${{ needs.build.outputs.openssl_version }}
+      CANDIDATE_BEATS: ${{ needs.build.outputs.beats_version }}
+
+    steps:
+    - name: Checkout the software
+      uses: actions/checkout@v7
+
+    # Download by artifact ID so a retry of this job gets the same image.
+    - name: Download verified image
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ needs.build.outputs.artifact_id }}
+        path: ${{ runner.temp }}/release-image
+
+    - name: Load verified image and check its identity
+      env:
+        EXPECTED_IMAGE_ID: ${{ needs.build.outputs.image_id }}
+      run: |
+        IMAGE_TAR=$(find "$RUNNER_TEMP/release-image" -type f -name image.tar | head -n1)
+        if [ -z "$IMAGE_TAR" ]; then
+          echo "::error::The verified image artifact was not found. Nothing was pushed."
+          exit 1
+        fi
+        docker load -i "$IMAGE_TAR"
+        ACTUAL_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE")
+        if [ -z "$EXPECTED_IMAGE_ID" ] || [ "$ACTUAL_IMAGE_ID" != "$EXPECTED_IMAGE_ID" ]; then
+          echo "::error::Loaded image ${ACTUAL_IMAGE_ID} is not the image the build verified (${EXPECTED_IMAGE_ID}). Nothing was pushed."
+          exit 1
+        fi
+        echo "Loaded verified image ${ACTUAL_IMAGE_ID}"
+
+    - name: Login to GitHub Repository
+      uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v6
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    # Compare the candidate with what each registry serves as :latest right now.
+    # The fallback variables play no part here, so a stale or edited variable
+    # cannot cause or permit a downgrade.
+    - name: Downgrade guard
       env:
         ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-        ECR_REPOSITORY: alpine-node-openssl-fips
       run: |
-        VERSION=$(docker run --rm --entrypoint /usr/bin/filebeat \
-          $ECR_REGISTRY/$ECR_REPOSITORY:latest version 2>&1 \
-          | grep -oP '\d+\.\d+\.\d+' | head -1)
-        echo "Beats version: $VERSION"
-        echo "version=$VERSION" >> $GITHUB_OUTPUT
+        set -o pipefail
+        source .github/scripts/release-lib.sh
+
+        BLOCKED=0
+        check_registry() {
+          local label="$1" repo="$2" digest
+          if ! digest=$(docker buildx imagetools inspect "${repo}:latest" --format '{{json .Manifest}}' | jq -er '.digest') \
+             || ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=Baseline unavailable::Cannot resolve ${repo}:latest in ${label} to a digest. Nothing was pushed. Investigate or restore the baseline through the authorized maintenance procedure; fallback values are not a substitute."
+            BLOCKED=1
+            return 0
+          fi
+          echo "${label}: :latest is ${digest}"
+          if ! docker pull --quiet "${repo}@${digest}" >/dev/null || ! probe_image "${repo}@${digest}"; then
+            echo "::error title=Baseline unavailable::Cannot confirm the OpenSSL and Beats versions installed in ${repo}@${digest} (${label} :latest). Nothing was pushed. Investigate or restore the baseline through the authorized maintenance procedure; fallback values are not a substitute."
+            BLOCKED=1
+            return 0
+          fi
+          check_not_older "$label" OpenSSL "$CANDIDATE_OPENSSL" "$PROBE_OPENSSL" || BLOCKED=1
+          check_not_older "$label" Beats "$CANDIDATE_BEATS" "$PROBE_BEATS" || BLOCKED=1
+        }
+
+        check_registry ECR "${ECR_REGISTRY}/${ECR_REPOSITORY}"
+        check_registry GHCR "${GHCR_IMAGE}"
+        if [ "$BLOCKED" -ne 0 ]; then
+          exit 1
+        fi
+        echo "Guard passed: OpenSSL ${CANDIDATE_OPENSSL} and Beats ${CANDIDATE_BEATS} are not older than either published image."
+
+    # ECR first. The digest pushed here is what the CVE report scans.
+    - name: Push to ECR
+      id: ecr
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        RUN_NUMBER: ${{ github.run_number }}
+      run: |
+        source .github/scripts/release-lib.sh
+        ECR_IMAGE="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+        # Releases get the bare run number; any other RELEASE_TAG prefixes it.
+        RUN_TAG="$RUN_NUMBER"
+        if [ "$RELEASE_TAG" != latest ]; then
+          RUN_TAG="${RELEASE_TAG}-${RUN_NUMBER}"
+        fi
+
+        if ! RUN_DIGEST=$(push_and_digest "$CANDIDATE_IMAGE" "${ECR_IMAGE}:${RUN_TAG}"); then
+          echo "::error::Pushing ${ECR_REPOSITORY}:${RUN_TAG} to ECR failed or reported no digest. ECR :${RELEASE_TAG} was not moved."
+          exit 1
+        fi
+        if ! LATEST_DIGEST=$(push_and_digest "$CANDIDATE_IMAGE" "${ECR_IMAGE}:${RELEASE_TAG}"); then
+          echo "::error::Promoting ${ECR_REPOSITORY}:${RELEASE_TAG} in ECR failed or reported no digest."
+          exit 1
+        fi
+        if [ "$LATEST_DIGEST" != "$RUN_DIGEST" ]; then
+          echo "::error::ECR :${RELEASE_TAG} (${LATEST_DIGEST}) is not the manifest pushed as :${RUN_TAG} (${RUN_DIGEST})."
+          exit 1
+        fi
+        echo "digest=${LATEST_DIGEST}" >> "$GITHUB_OUTPUT"
+        echo "- ECR \`${ECR_REPOSITORY}:${RELEASE_TAG}\` and \`:${RUN_TAG}\` → \`${LATEST_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Push to GHCR
+      run: |
+        source .github/scripts/release-lib.sh
+        if ! GHCR_DIGEST=$(push_and_digest "$CANDIDATE_IMAGE" "${GHCR_IMAGE}:${RELEASE_TAG}"); then
+          echo "::error::Promoting ${GHCR_IMAGE}:${RELEASE_TAG} failed. ECR :${RELEASE_TAG} is already published. Re-run this job to bring GHCR in line."
+          exit 1
+        fi
+        echo "- GHCR \`${GHCR_IMAGE}:${RELEASE_TAG}\` → \`${GHCR_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Raises the fallback variables after a successful publish. It is its own job
+  # so that a failure here marks the run failed without affecting publishing or
+  # the CVE report, and so the App key is never held alongside registry
+  # credentials. Skipped when neither version came from upstream.
+  update-fallbacks:
+    runs-on: ubuntu-latest
+    needs: [build, publish]
+    if: ${{ needs.build.outputs.openssl_source == 'upstream' || needs.build.outputs.beats_source == 'upstream' }}
+    concurrency:
+      group: fallback-version-update
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+
+    env:
+      CANDIDATE_OPENSSL: ${{ needs.build.outputs.openssl_version }}
+      CANDIDATE_BEATS: ${{ needs.build.outputs.beats_version }}
+      OPENSSL_SOURCE: ${{ needs.build.outputs.openssl_source }}
+      BEATS_SOURCE: ${{ needs.build.outputs.beats_source }}
+
+    steps:
+    - name: Checkout the software
+      uses: actions/checkout@v7
+
+    - name: Check fallback updater credentials
+      env:
+        APP_CLIENT_ID: ${{ secrets.VERSION_UPDATER_APP_CLIENT_ID }}
+        APP_PRIVATE_KEY: ${{ secrets.VERSION_UPDATER_APP_PRIVATE_KEY }}
+      run: |
+        MISSING=""
+        [ -n "$APP_CLIENT_ID" ] || MISSING="VERSION_UPDATER_APP_CLIENT_ID"
+        [ -n "$APP_PRIVATE_KEY" ] || MISSING="${MISSING:+$MISSING and }VERSION_UPDATER_APP_PRIVATE_KEY"
+        if [ -n "$MISSING" ]; then
+          echo "::error title=Fallback update failed::Secret ${MISSING} is not set as a repository secret, so the fallback variables cannot be updated. The image is published; add the secret and re-run this job."
+          exit 1
+        fi
+
+    # The App holds only repository Variables write and is installed on this
+    # repository only, so the token it mints can do nothing else.
+    - name: Mint fallback updater token
+      id: app-token
+      uses: actions/create-github-app-token@v3
+      with:
+        client-id: ${{ secrets.VERSION_UPDATER_APP_CLIENT_ID }}
+        private-key: ${{ secrets.VERSION_UPDATER_APP_PRIVATE_KEY }}
+
+    # Each variable is read fresh and only ever raised, so overlapping runs
+    # cannot move a fallback backwards.
+    - name: Update fallback versions
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+      run: |
+        set -o pipefail
+        source .github/scripts/release-lib.sh
+
+        # A complete, successful list tells an absent variable from a failed read.
+        if ! STORED=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/variables?per_page=30" --jq '.variables[] | [.name, .value] | @tsv'); then
+          echo "::error title=Fallback update failed::Could not read the repository variables with the fallback updater token. The image is published; the fallback variables were not changed."
+          exit 1
+        fi
+
+        FAILED=0
+        update_fallback() {
+          local component="$1" var="$2" source="$3" published="$4" present=false stored=""
+          if [ "$source" != upstream ]; then
+            echo "${var}: skipped, ${component} came from the fallback in this run"
+            return 0
+          fi
+          if stored=$(awk -F'\t' -v name="$var" '$1 == name { print $2; found = 1 } END { exit !found }' <<<"$STORED"); then
+            present=true
+          fi
+          case "$(fallback_update_action "$component" "$present" "$stored" "$published")" in
+            set)
+              if gh variable set "$var" --body "$published" --repo "$GITHUB_REPOSITORY"; then
+                echo "${var}: updated '${stored}' -> ${published}"
+                echo "- \`${var}\` updated to \`${published}\`" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::error title=Fallback update failed::Could not write repository variable ${var} (wanted ${published}). The image is published and stays published."
+                FAILED=1
+              fi
+              ;;
+            keep)
+              echo "${var}: unchanged, stored ${stored} is not older than ${published}"
+              ;;
+            *)
+              echo "::error title=Fallback update failed::Repository variable ${var} holds '${stored}', which is not a valid release version. It was not overwritten; correct it in repository settings."
+              FAILED=1
+              ;;
+          esac
+        }
+
+        update_fallback openssl FALLBACK_VERSION_OPENSSL "$OPENSSL_SOURCE" "$CANDIDATE_OPENSSL"
+        update_fallback beats FALLBACK_VERSION_BEATS "$BEATS_SOURCE" "$CANDIDATE_BEATS"
+        if [ "$FAILED" -ne 0 ]; then
+          exit 1
+        fi
 
   beats-cve-report:
     runs-on: ubuntu-latest
-    needs: build
-    # Skip on pull_request — no ECR push occurs, nothing to scan
-    if: github.event_name != 'pull_request'
+    # Runs when publish succeeded, and scans exactly the image digest it pushed
+    # to ECR rather than whatever :latest points at later. It does not depend on
+    # update-fallbacks, so a failed fallback update does not stop the report.
+    needs: [build, publish]
     permissions:
       contents: write
 
     env:
       ECR_REPOSITORY: alpine-node-openssl-fips
+      ECR_DIGEST: ${{ needs.publish.outputs.ecr_digest }}
       BEATS_VERSION: ${{ needs.build.outputs.beats_version }}
       ELASTIC_DEPLOYMENT_ID: 96949b9e33264bbba8e8934a7c7984de
 
@@ -177,13 +454,13 @@ jobs:
       env:
         ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
       run: |
-        echo "Waiting for ECR enhanced scan on $ECR_REPOSITORY:latest..."
+        echo "Waiting for ECR enhanced scan on $ECR_REPOSITORY@$ECR_DIGEST..."
         TIMEOUT=300
         ELAPSED=0
         while true; do
           STATUS=$(aws ecr describe-image-scan-findings \
             --repository-name $ECR_REPOSITORY \
-            --image-id imageTag=latest \
+            --image-id imageDigest=$ECR_DIGEST \
             --query "imageScanStatus.status" \
             --output text 2>/dev/null || echo "PENDING")
           STATUS=$(echo "$STATUS" | head -1)
@@ -204,7 +481,7 @@ jobs:
       run: |
         aws ecr describe-image-scan-findings \
           --repository-name $ECR_REPOSITORY \
-          --image-id imageTag=latest \
+          --image-id imageDigest=$ECR_DIGEST \
           --output json > beats-cve-raw.json
         echo "Total findings: $(jq '.imageScanFindings.enhancedFindings | length' beats-cve-raw.json)"
 
