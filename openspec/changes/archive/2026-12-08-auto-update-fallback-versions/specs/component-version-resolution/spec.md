@@ -10,7 +10,7 @@ downgrading the production images in GHCR or ECR.
 The release workflow SHALL authenticate its lookup for the highest published
 stable OpenSSL 3.5.x version and latest stable Beats release with `GITHUB_TOKEN`.
 It SHALL attempt each lookup independently up to three times, with a per-request
-timeout and a total budget of no more than 35 seconds per component.
+timeout and a total budget of no more than 60 seconds per component.
 Only valid stable `X.Y.Z` releases, in the 3.5 series for OpenSSL, SHALL be accepted
 from a successful HTTP response.
 

@@ -14,7 +14,7 @@ mkdir -p "$STUB_DIR/bin"
 # curl stub: answers like `curl -w "\n%{http_code}"`. It serves
 #   $STUB_DIR/openssl.refs.json            for the 3.5.x tag list
 #   $STUB_DIR/openssl.release.<X.Y.Z>.json for a release (HTTP 404 if absent)
-#   $STUB_DIR/beats.latest.json            for the latest Beats release
+#   $STUB_DIR/beats.releases.json          for the Beats release list
 # The first <name>.failcount calls for a component return HTTP 403, or fail as a
 # transport error when <name>.failmode contains "transport".
 cat >"$STUB_DIR/bin/curl" <<'EOF'
@@ -22,7 +22,7 @@ cat >"$STUB_DIR/bin/curl" <<'EOF'
 url="${!#}"
 case "$url" in
   *openssl/openssl/*) name=openssl ;;
-  *elastic/beats/releases/latest*) name=beats ;;
+  *elastic/beats/releases*) name=beats ;;
   *) exit 6 ;;
 esac
 calls=$(cat "$STUB_DIR/$name.calls" 2>/dev/null || echo 0)
@@ -37,7 +37,7 @@ fi
 case "$url" in
   *matching-refs/tags/openssl-3.5.*) file="$STUB_DIR/openssl.refs.json" ;;
   *releases/tags/openssl-*) file="$STUB_DIR/openssl.release.${url##*/openssl-}.json" ;;
-  *) file="$STUB_DIR/beats.latest.json" ;;
+  *) file="$STUB_DIR/beats.releases.json" ;;
 esac
 if [ -f "$file" ]; then cat "$file"; printf '\n200'; else printf '{"message":"Not Found"}\n404'; fi
 EOF
@@ -98,7 +98,12 @@ reset_lookup() {
   ] | map({ref: .})' >"$STUB_DIR/openssl.refs.json"
   release_json 3.5.9
   release_json 3.5.10
-  jq -n '{tag_name:"v9.5.7", draft:false, prerelease:false}' >"$STUB_DIR/beats.latest.json"
+  beats_releases v9.4.10 v8.19.26 v9.5.7 v9.5.6
+}
+beats_releases() { # <tag>... (newest first); a tag ending in :draft or :pre is flagged
+  printf '%s\n' "$@" | jq -R '(split(":")) as $p
+    | {tag_name:$p[0], draft:($p[1] == "draft"), prerelease:($p[1] == "pre")}' \
+    | jq -s . >"$STUB_DIR/beats.releases.json"
 }
 calls() { cat "$STUB_DIR/$1.calls" 2>/dev/null || echo 0; }
 
@@ -121,7 +126,7 @@ check "cmp invalid input" 2 "$(status version_cmp 9.5 9.5.7)"
 reset_lookup
 check "openssl picks highest stable 3.5.x (numeric, not 3.5.9)" 3.5.10 "$(lookup_with_retry openssl 2>/dev/null)"
 check "openssl needs two requests" 2 "$(calls openssl)"
-check "beats latest" 9.5.7 "$(lookup_with_retry beats 2>/dev/null)"
+check "beats picks highest, not newest" 9.5.7 "$(lookup_with_retry beats 2>/dev/null)"
 
 reset_lookup
 rm "$STUB_DIR/openssl.release.3.5.10.json"
@@ -161,10 +166,12 @@ jq -n '[{ref:"refs/tags/openssl-3.5.0-beta1"}]' >"$STUB_DIR/openssl.refs.json"
 check "no stable tag is a failed attempt" 1 "$(status lookup_with_retry openssl)"
 
 reset_lookup
-jq -n '{tag_name:"v9.6.0-rc1", draft:false, prerelease:false}' >"$STUB_DIR/beats.latest.json"
-check "non-numeric beats tag rejected" 1 "$(status lookup_with_retry beats)"
-jq -n '{tag_name:"v9.6.0", draft:false, prerelease:true}' >"$STUB_DIR/beats.latest.json"
-check "beats prerelease rejected" 1 "$(status lookup_with_retry beats)"
+beats_releases v9.6.0-rc1 v9.6.0:pre v9.6.0:draft v9.5.7
+check "beats skips non-numeric, prerelease, and draft" 9.5.7 "$(lookup_with_retry beats 2>/dev/null)"
+beats_releases v9.6.0-rc1 v9.6.0:pre
+check "no stable beats release is a failed attempt" 1 "$(status lookup_with_retry beats)"
+echo '{"message":"something else"}' >"$STUB_DIR/beats.releases.json"
+check "non-list beats body is a failed attempt" 1 "$(status lookup_with_retry beats)"
 
 # --- resolve ----------------------------------------------------------------
 reset_lookup

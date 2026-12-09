@@ -8,10 +8,10 @@ Run `build` for the existing triggers without production write credentials.
 Resolve the highest published stable OpenSSL 3.5.x version and the latest
 stable Beats release independently. Authenticate to
 `api.github.com` with `GITHUB_TOKEN`, allow three attempts per component with
-approximately 5- and 15-second waits, and cap each attempt at 4 seconds including
+approximately 5- and 15-second waits, and cap each attempt at 10 seconds including
 connection time and any pagination. Do not select an OpenSSL version from a
 partial release list. The full release list is several megabytes over four or
-more pages, which does not fit the 4-second cap reliably, so read the complete
+more pages, which does not fit the per-attempt cap reliably, so read the complete
 list of `openssl-3.5.*` tags (one small request) and confirm that the highest
 tag has a published stable release; skip a tag that is not released yet. A transport failure, unsuccessful HTTP response, or missing or
 invalid version counts as a failed attempt. Avoid letting Bash exit on these

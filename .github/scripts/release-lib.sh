@@ -51,7 +51,7 @@ version_cmp() {
 # and GH_API_BODY. Returns 1 only on a transport failure or timeout; callers
 # decide what each HTTP status means.
 _gh_api_request() {
-  local out args=(-sS --max-time "${LOOKUP_ATTEMPT_SECONDS:-4}" -H "Accept: application/vnd.github+json" -w '\n%{http_code}')
+  local out args=(-sS --max-time "${LOOKUP_ATTEMPT_SECONDS:-10}" -H "Accept: application/vnd.github+json" -w '\n%{http_code}')
   GH_API_STATUS=""
   GH_API_BODY=""
   if [ -n "${GITHUB_TOKEN:-}" ]; then
@@ -101,19 +101,26 @@ lookup_openssl_once() {
 }
 
 # lookup_beats_once
-# Prints the latest stable Beats release.
+# Prints the highest published stable Beats release.
+#
+# Elastic ships several release lines at once (for example 9.5.x, 9.4.x, 8.19.x),
+# so the newest release is not always the highest version. This reads the most
+# recent 100 releases (newest first, so they include the highest) and picks the
+# highest stable X.Y.Z.
 lookup_beats_once() {
   local api="${GITHUB_API_URL:-https://api.github.com}" version
-  _gh_api_request "${api}/repos/elastic/beats/releases/latest" || return 1
-  [ "$GH_API_STATUS" = 200 ] || { echo "Beats latest release returned HTTP ${GH_API_STATUS}" >&2; return 1; }
-  version=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' <<<"$GH_API_BODY") || return 1
-  version="${version#v}"
-  valid_component_version beats "$version" || return 1
+  _gh_api_request "${api}/repos/elastic/beats/releases?per_page=100" || return 1
+  [ "$GH_API_STATUS" = 200 ] || { echo "Beats release list returned HTTP ${GH_API_STATUS}" >&2; return 1; }
+  jq -e 'type == "array"' <<<"$GH_API_BODY" >/dev/null || return 1
+  version=$(jq -r '.[] | select(.draft == false and .prerelease == false) | .tag_name' <<<"$GH_API_BODY" \
+    | sed 's/^v//' | while read -r v; do valid_component_version beats "$v" && printf '%s\n' "$v"; done \
+    | sort -V | tail -n1)
+  [ -n "$version" ] || return 1
   printf '%s\n' "$version"
 }
 
 # lookup_with_retry <openssl|beats>
-# Up to 3 attempts, each capped at LOOKUP_ATTEMPT_SECONDS (default 4) including
+# Up to 3 attempts, each capped at LOOKUP_ATTEMPT_SECONDS (default 10) including
 # connection time and pagination, with waits of LOOKUP_WAITS (default "5 15")
 # seconds between them. Prints the version, or returns 1 after the last attempt.
 lookup_with_retry() {
@@ -122,7 +129,7 @@ lookup_with_retry() {
   read -r -a waits <<<"${LOOKUP_WAITS:-5 15}"
   for attempt in 1 2 3; do
     # shellcheck disable=SC2016  # $1/$2 are expanded by the inner bash
-    if version=$(timeout "${LOOKUP_ATTEMPT_SECONDS:-4}" \
+    if version=$(timeout "${LOOKUP_ATTEMPT_SECONDS:-10}" \
           bash -c 'source "$1" && "lookup_${2}_once"' _ "$RELEASE_LIB" "$component") \
         && valid_component_version "$component" "$version"; then
       printf '%s\n' "$version"

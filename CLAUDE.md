@@ -65,7 +65,7 @@ All three workflows target AWS ECR + ghcr.io:
 - **`build.yml`** — Production pipeline. Triggers: daily 10:00 UTC, push to main,
   PRs to main, manual dispatch. Four jobs:
   - `build` — runs for every trigger and never pushes. Resolves component versions
-    (Alpine digest, highest stable OpenSSL 3.5.x, latest stable Beats) with authenticated
+    (Alpine digest, highest stable OpenSSL 3.5.x, highest stable Beats) with authenticated
     `api.github.com` lookups, 3 attempts each. If a lookup fails it uses the repo variable
     `FALLBACK_VERSION_OPENSSL` / `FALLBACK_VERSION_BEATS` and puts a warning on the run.
     Builds with buildx local cache (`.buildx-cache/`), then verifies the loaded image:
