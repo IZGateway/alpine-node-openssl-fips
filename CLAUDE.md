@@ -146,7 +146,10 @@ in-flight changes in `openspec/changes/<name>/`, archived under `openspec/change
 Three capabilities — `daily-cve-scan`, `weekly-email-report`, `cve-reports-branch` —
 document the CVE pipeline the workflows implement.
 
-The `.github/skills/openspec-*/` directories are Claude Code skills driving the workflow,
-exposed as `/opsx:new`, `/opsx:apply`, `/opsx:verify`, `/opsx:archive`, etc. (prompt
-versions in `.github/prompts/opsx-*.prompt.md`). Use these rather than hand-editing
-OpenSpec files when working on a change.
+This repo requires the OpenSpec CLI **2.0.0 or later**. The `openspec-*` skills drive the
+workflow. OpenSpec installs them globally on each machine (for Claude Code, in
+`~/.claude/skills/`), and this repo does not contain them. Use these rather than
+hand-editing OpenSpec files when working on a change. Before any OpenSpec work, run
+`openspec --version`. If the command is missing, the version is below 2.0.0, or the
+`openspec-*` skills are not available, stop and tell the user to upgrade
+(`npm install -g @fission-ai/openspec@latest`, then `openspec update` in this repo).
